@@ -327,13 +327,14 @@ impl ExplorerContract {
     pub fn transfer_admin(env: Env, current_admin: Address, new_admin: Address) {
         current_admin.require_auth();
         // See SECURITY.md's Admin Transfer Procedure for the required auth envelope.
-        new_admin.require_auth();
 
         let stored = Self::admin(&env);
 
         if current_admin != stored {
             panic_with_error!(&env, Error::Unauthorized);
         }
+
+        new_admin.require_auth();
 
         env.storage().persistent().set(&DataKey::Admin, &new_admin);
         Self::bump_ttl(&env);
@@ -586,7 +587,10 @@ impl ExplorerContract {
 
         env.storage().persistent().set(&DataKey::EventLog(seq), &event);
         env.storage().persistent().extend_ttl(&DataKey::EventLog(seq), EVENT_TTL_MIN, EVENT_TTL_MAX);
-        env.storage().instance().set(&DataKey::EventSeq, &(seq + 1));
+        env.storage().persistent().set(&DataKey::EventSeq, &(seq + 1));
+        env.storage().persistent().extend_ttl(
+            &DataKey::EventSeq, EVENTSEQ_TTL_THRESHOLD, EVENTSEQ_TTL_BUMP,
+        );
         Self::bump_ttl(&env);
     }
 
@@ -718,7 +722,7 @@ mod tests {
     use super::*;
     use soroban_sdk::{
         testutils::{
-            storage::{Instance as _, Persistent as _},
+            storage::Instance as _,
             Address as _, Events as _, Ledger as _,
         },
         Env, IntoVal, TryFromVal,
