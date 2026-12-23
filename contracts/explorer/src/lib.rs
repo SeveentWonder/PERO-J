@@ -534,11 +534,74 @@ impl ExplorerContract {
             .unwrap_or_else(|| panic_with_error!(&env, Error::NotFound))
     }
 
+    /// Admin-only removal of a registered contract and its metadata.
+    pub fn deregister_contract(env: Env, admin: Address, contract_id: BytesN<32>) {
+        admin.require_auth();
+        if admin != Self::admin(&env) {
+            panic_with_error!(&env, Error::Unauthorized);
+        }
+
+        let key = DataKey::Contract(contract_id.clone());
+        if !env.storage().persistent().has(&key) {
+            panic_with_error!(&env, Error::NotFound);
+        }
+
+        let mut contract_ids: Vec<BytesN<32>> = env.storage()
+            .persistent()
+            .get(&DataKey::ContractList)
+            .unwrap_or_else(|| Vec::new(&env));
+        let idx = contract_ids
+            .first_index_of(&contract_id)
+            .unwrap_or_else(|| panic_with_error!(&env, Error::NotFound));
+
+        contract_ids.remove(idx);
+        env.storage().persistent().remove(&key);
+        env.storage().persistent().set(&DataKey::ContractList, &contract_ids);
+        env.storage().persistent().extend_ttl(
+            &DataKey::ContractList, TTL_THRESHOLD, TTL_EXTEND_TO,
+        );
+        Self::bump_ttl(&env);
+
+        env.events().publish(
+            (symbol_short!("dereg"), contract_id),
+            (),
+        );
+    }
+
     /// Return all registered contract IDs.
     pub fn get_contracts(env: Env) -> Vec<BytesN<32>> {
         env.storage().persistent()
             .get(&DataKey::ContractList)
             .unwrap_or(Vec::new(&env))
+    }
+
+    /// Return a deterministic page of registered contract IDs.
+    ///
+    /// `offset` is the zero-based index of the first ID and `limit` is capped
+    /// at [`MAX_PAGE`]. Out-of-range offsets yield an empty vector.
+    pub fn get_contracts_page(env: Env, offset: u32, limit: u32) -> Vec<BytesN<32>> {
+        if limit > MAX_PAGE {
+            panic_with_error!(&env, Error::LimitExceeded);
+        }
+
+        let contract_ids: Vec<BytesN<32>> = env.storage()
+            .persistent()
+            .get(&DataKey::ContractList)
+            .unwrap_or_else(|| Vec::new(&env));
+        let total = contract_ids.len();
+        let mut page: Vec<BytesN<32>> = Vec::new(&env);
+        if limit == 0 || offset >= total {
+            return page;
+        }
+        let end = offset.saturating_add(limit).min(total);
+        let mut i = offset;
+        while i < end {
+            if let Some(id) = contract_ids.get(i) {
+                page.push_back(id);
+            }
+            i += 1;
+        }
+        page
     }
 
     // ── Event Decoder ─────────────────────────────────────────────────────────
@@ -1414,6 +1477,114 @@ mod tests {
         let after = client.get_council();
         assert_eq!(after.members.len(), 1);
         assert_eq!(after.members.get(0).unwrap(), member2);
+    }
+
+    #[test]
+    fn test_get_contracts_page_boundaries() {
+        let (env, client) = setup!();
+        let admin = Address::generate(&env);
+        client.init(&admin);
+
+        for i in 1..=5u8 {
+            let cid = BytesN::from_array(&env, &[30 + i; 32]);
+            client.register_contract(&admin, &cid, &meta_with(&env, &admin, 1, 0));
+        }
+
+        let first = client.get_contracts_page(&0u32, &2u32);
+        assert_eq!(first.len(), 2);
+        assert_eq!(first.get(0).unwrap(), BytesN::from_array(&env, &[31u8; 32]));
+        assert_eq!(first.get(1).unwrap(), BytesN::from_array(&env, &[32u8; 32]));
+
+        let middle = client.get_contracts_page(&2u32, &2u32);
+        assert_eq!(middle.len(), 2);
+        assert_eq!(middle.get(0).unwrap(), BytesN::from_array(&env, &[33u8; 32]));
+        assert_eq!(middle.get(1).unwrap(), BytesN::from_array(&env, &[34u8; 32]));
+
+        let last = client.get_contracts_page(&4u32, &2u32);
+        assert_eq!(last.len(), 1);
+        assert_eq!(last.get(0).unwrap(), BytesN::from_array(&env, &[35u8; 32]));
+
+        assert_eq!(client.get_contracts_page(&5u32, &2u32).len(), 0);
+        assert_eq!(client.get_contracts_page(&100u32, &2u32).len(), 0);
+        assert_eq!(client.get_contracts_page(&0u32, &0u32).len(), 0);
+        assert_eq!(client.get_contracts_page(&0u32, &MAX_PAGE).len(), 5);
+    }
+
+    #[test]
+    fn test_get_contracts_page_rejects_oversized_limit() {
+        let (env, client) = setup!();
+        let admin = Address::generate(&env);
+        client.init(&admin);
+
+        assert_eq!(
+            client.try_get_contracts_page(&0u32, &(MAX_PAGE + 1)),
+            Err(Ok(soroban_sdk::Error::from_contract_error(
+                Error::LimitExceeded as u32
+            )))
+        );
+    }
+
+    #[test]
+    fn test_deregister_contract_removes_entry_and_emits_event() {
+        let (env, client) = setup!();
+        let admin = Address::generate(&env);
+        client.init(&admin);
+
+        let cid_1 = BytesN::from_array(&env, &[41u8; 32]);
+        let cid_2 = BytesN::from_array(&env, &[42u8; 32]);
+        let cid_3 = BytesN::from_array(&env, &[43u8; 32]);
+        client.register_contract(&admin, &cid_1, &meta_with(&env, &admin, 1, 0));
+        client.register_contract(&admin, &cid_2, &meta_with(&env, &admin, 1, 0));
+        client.register_contract(&admin, &cid_3, &meta_with(&env, &admin, 1, 0));
+
+        client.deregister_contract(&admin, &cid_2);
+
+        let (_, topics, _) = env.events().all().last().unwrap();
+        assert_eq!(topics, (symbol_short!("dereg"), cid_2.clone()).into_val(&env));
+
+        let remaining = client.get_contracts();
+        assert_eq!(remaining.len(), 2);
+        assert_eq!(remaining.get(0).unwrap(), cid_1);
+        assert_eq!(remaining.get(1).unwrap(), cid_3);
+
+        assert!(matches!(
+            client.try_get_contract(&cid_2),
+            Err(Ok(e)) if e == soroban_sdk::Error::from_contract_error(Error::NotFound as u32)
+        ));
+    }
+
+    #[test]
+    fn test_deregister_contract_requires_admin() {
+        let (env, client) = setup!();
+        let admin = Address::generate(&env);
+        let attacker = Address::generate(&env);
+        client.init(&admin);
+
+        let cid = BytesN::from_array(&env, &[44u8; 32]);
+        client.register_contract(&admin, &cid, &meta_with(&env, &admin, 1, 0));
+
+        assert_eq!(
+            client.try_deregister_contract(&attacker, &cid),
+            Err(Ok(soroban_sdk::Error::from_contract_error(
+                Error::Unauthorized as u32
+            )))
+        );
+        assert_eq!(client.get_contracts().len(), 1);
+    }
+
+    #[test]
+    fn test_deregister_unknown_contract_panics() {
+        let (env, client) = setup!();
+        let admin = Address::generate(&env);
+        client.init(&admin);
+
+        let cid = BytesN::from_array(&env, &[45u8; 32]);
+        assert_eq!(
+            client.try_deregister_contract(&admin, &cid),
+            Err(Ok(soroban_sdk::Error::from_contract_error(
+                Error::NotFound as u32
+            )))
+        );
     }
 }
 
