@@ -344,6 +344,19 @@ impl ExplorerContract {
         );
     }
 
+    /// Upgrade the contract WASM to `new_wasm_hash` (admin only).
+    pub fn upgrade(env: Env, admin: Address, new_wasm_hash: BytesN<32>) {
+        admin.require_auth();
+        if admin != Self::admin(&env) {
+            panic_with_error!(&env, Error::Unauthorized);
+        }
+        env.events().publish(
+            (symbol_short!("upgrade"),),
+            (new_wasm_hash.clone(), admin),
+        );
+        env.deployer().update_current_contract_wasm(new_wasm_hash);
+    }
+
     // ── Indexer allowlist ─────────────────────────────────────────────────────
 
     /// Whitelist `indexer` as a trusted event submitter.
@@ -1414,6 +1427,40 @@ mod tests {
         let after = client.get_council();
         assert_eq!(after.members.len(), 1);
         assert_eq!(after.members.get(0).unwrap(), member2);
+    }
+
+    #[test]
+    fn test_upgrade_requires_admin() {
+        let (env, client) = setup!();
+        let admin = Address::generate(&env);
+        let attacker = Address::generate(&env);
+        client.init(&admin);
+
+        let hash = BytesN::from_array(&env, &[51u8; 32]);
+        assert_eq!(
+            client.try_upgrade(&attacker, &hash),
+            Err(Ok(soroban_sdk::Error::from_contract_error(
+                Error::Unauthorized as u32
+            )))
+        );
+    }
+
+    #[test]
+    fn test_upgrade_emits_event() {
+        let (env, client) = setup!();
+        let admin = Address::generate(&env);
+        client.init(&admin);
+
+        let mock_wasm = [0u8; 0];
+        let hash = env.deployer().upload_contract_wasm(mock_wasm.as_slice());
+        client.upgrade(&admin, &hash);
+
+        let (_, topics, data) = env.events().all().last().unwrap();
+        assert_eq!(topics, (symbol_short!("upgrade"),).into_val(&env));
+        let (emitted_hash, emitted_admin): (BytesN<32>, Address) =
+            TryFromVal::try_from_val(&env, &data).unwrap();
+        assert_eq!(emitted_hash, hash);
+        assert_eq!(emitted_admin, admin);
     }
 }
 
